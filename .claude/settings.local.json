@@ -1,0 +1,22 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(npm install *)",
+      "Bash(npm approve-scripts *)",
+      "Bash(cd /d D:\\\\project_1)",
+      "Bash(npx vite *)",
+      "Bash(mkdir -p /d/project_1/public/textures)",
+      "Bash(curl -L -o earth_atmos_2048.jpg \"https://threejs.org/examples/textures/planets/earth_atmos_2048.jpg\" --progress-bar)",
+      "Bash(curl -L -o earth_specular_2048.jpg \"https://threejs.org/examples/textures/planets/earth_specular_2048.jpg\" -s)",
+      "Bash(curl -L -o earth_normal_2048.jpg \"https://threejs.org/examples/textures/planets/earth_normal_2048.jpg\" -s)",
+      "Bash(curl -L -o earth_clouds_1024.png \"https://threejs.org/examples/textures/planets/earth_clouds_1024.png\" -s)",
+      "Bash(wait)",
+      "Bash(curl -L -o \"D:/project_1/public/textures/earth_normal_2048.jpg\" \"https://threejs.org/examples/textures/planets/earth_normal_2048.jpg\" --progress-bar)",
+      "Bash(curl -L -o \"D:/project_1/public/textures/earth_clouds_1024.png\" \"https://threejs.org/examples/textures/planets/earth_clouds_1024.png\" --progress-bar)",
+      "Bash(git init *)",
+      "Bash(git add *)",
+      "Bash(git rm *)",
+      "Bash(git commit -m 'feat: initial commit — Weather Globe Vue 3 app *)"
+    ]
+  }
+}
