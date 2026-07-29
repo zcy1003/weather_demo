@@ -21,11 +21,10 @@ import * as THREE from 'three'
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls'
 import {
   latLngToVector3,
-  createRainParticles,
-  createSnowParticles,
-  createCloudMarker,
+  createWeatherEffect,
   createCityMarker,
-  updateParticles
+  updateWeatherObject,
+  disposeObject
 } from '../utils/weatherEffects'
 import { MAJOR_CITIES, WEATHER_CONFIG } from '../data/cities'
 
@@ -47,8 +46,12 @@ const tooltipStyle = ref({ left: '0px', top: '0px' })
 let scene, camera, renderer, controls
 let earth, clouds, atmosphere, stars
 let cityMarkers = []
-let weatherParticles = []
+let weatherSystems = []
 let animationId
+let resizeObserver
+let autoRotateTimer
+let destroyed = false
+const clock = new THREE.Clock()
 
 // 鼠标射线检测
 const raycaster = new THREE.Raycaster()
@@ -56,6 +59,7 @@ const mouse = new THREE.Vector2()
 
 // 常量
 const GLOBE_RADIUS = 2.5
+const cameraToMarker = new THREE.Vector3()
 
 // 天气颜色映射
 const WEATHER_COLORS = {
@@ -85,26 +89,30 @@ function initThree() {
   renderer.setSize(w, h)
   renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2))
   renderer.setClearColor(0x000000, 0)
+  renderer.outputColorSpace = THREE.SRGBColorSpace
+  renderer.toneMapping = THREE.ACESFilmicToneMapping
+  renderer.toneMappingExposure = 1.08
   container.value.appendChild(renderer.domElement)
 
   // 控制器
   controls = new OrbitControls(camera, renderer.domElement)
   controls.enableDamping = true
-  controls.dampingFactor = 0.05
+  controls.dampingFactor = 0.045
   controls.minDistance = 3.5
-  controls.maxDistance = 12
-  controls.autoRotate = true
-  controls.autoRotateSpeed = 0.3
+  controls.maxDistance = 10
+  controls.enablePan = false
+  controls.autoRotate = !window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  controls.autoRotateSpeed = 0.28
 
   // 灯光
-  const ambientLight = new THREE.AmbientLight(0xffffff, 0.3)
+  const ambientLight = new THREE.HemisphereLight(0xb9d9ff, 0x07101f, 0.72)
   scene.add(ambientLight)
 
-  const sunLight = new THREE.DirectionalLight(0xffffff, 1.2)
-  sunLight.position.set(5, 3, 5)
+  const sunLight = new THREE.DirectionalLight(0xfff3d6, 2.25)
+  sunLight.position.set(6, 3.5, 5)
   scene.add(sunLight)
 
-  const fillLight = new THREE.DirectionalLight(0x4488ff, 0.2)
+  const fillLight = new THREE.DirectionalLight(0x3c76d7, 0.42)
   fillLight.position.set(-5, -3, -5)
   scene.add(fillLight)
 }
@@ -122,8 +130,9 @@ function createEarth() {
   const earthGeo = new THREE.SphereGeometry(GLOBE_RADIUS, 64, 64)
   const earthMat = new THREE.MeshPhongMaterial({
     color:    new THREE.Color(0x1a4a8a),  // 占位色：深海蓝
-    specular: new THREE.Color(0x444444),
-    shininess: 25,
+    specular: new THREE.Color(0x6a7f92),
+    emissive: new THREE.Color(0x020b16),
+    shininess: 18,
   })
 
   earth = new THREE.Mesh(earthGeo, earthMat)
@@ -133,9 +142,11 @@ function createEarth() {
   // 云层
   const cloudGeo = new THREE.SphereGeometry(GLOBE_RADIUS + 0.03, 64, 64)
   const cloudMat = new THREE.MeshPhongMaterial({
+    color: 0xf3f7ff,
     transparent: true,
-    opacity:     0.3,
+    opacity:     0.36,
     depthWrite:  false,
+    alphaTest: 0.025,
   })
   clouds = new THREE.Mesh(cloudGeo, cloudMat)
   clouds.visible = false
@@ -149,6 +160,12 @@ function createEarth() {
 
   // 所有纹理加载完成后一次性应用，避免出现半裸状态
   manager.onLoad = () => {
+    if (destroyed) return
+    mapTex.colorSpace = THREE.SRGBColorSpace
+    mapTex.anisotropy = Math.min(renderer.capabilities.getMaxAnisotropy(), 8)
+    normalTex.anisotropy = mapTex.anisotropy
+    specularTex.anisotropy = mapTex.anisotropy
+    cloudTex.anisotropy = mapTex.anisotropy
     earthMat.map         = mapTex
     earthMat.specularMap = specularTex
     earthMat.normalMap   = normalTex
@@ -162,22 +179,32 @@ function createEarth() {
     clouds.visible = true
     loading.value  = false
   }
+  manager.onError = url => {
+    console.warn(`[Globe] texture failed to load: ${url}`)
+    earth.visible = true
+    loading.value = false
+  }
 
   // 大气层光晕（无需纹理，立即显示）
-  const atmosGeo = new THREE.SphereGeometry(GLOBE_RADIUS + 0.15, 64, 64)
+  const atmosGeo = new THREE.SphereGeometry(GLOBE_RADIUS + 0.085, 64, 64)
   const atmosMat = new THREE.ShaderMaterial({
     vertexShader: `
       varying vec3 vNormal;
+      varying vec3 vViewPosition;
       void main() {
         vNormal = normalize(normalMatrix * normal);
-        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        vec4 viewPosition = modelViewMatrix * vec4(position, 1.0);
+        vViewPosition = viewPosition.xyz;
+        gl_Position = projectionMatrix * viewPosition;
       }
     `,
     fragmentShader: `
       varying vec3 vNormal;
+      varying vec3 vViewPosition;
       void main() {
-        float intensity = pow(0.6 - dot(vNormal, vec3(0, 0, 1.0)), 3.5);
-        gl_FragColor = vec4(0.3, 0.6, 1.0, 1.0) * intensity;
+        vec3 viewDirection = normalize(-vViewPosition);
+        float fresnel = pow(1.0 - abs(dot(vNormal, viewDirection)), 3.2);
+        gl_FragColor = vec4(0.22, 0.58, 1.0, fresnel * 0.48);
       }
     `,
     side: THREE.BackSide,
@@ -204,7 +231,15 @@ function createStars() {
     )
   }
   starsGeo.setAttribute('position', new THREE.Float32BufferAttribute(starPositions, 3))
-  const starsMat = new THREE.PointsMaterial({ color: 0xffffff, size: 0.1, transparent: true, opacity: 0.8 })
+  const starsMat = new THREE.PointsMaterial({
+    color: 0xdde9ff,
+    size: 0.075,
+    sizeAttenuation: true,
+    transparent: true,
+    opacity: 0.7,
+    depthWrite: false,
+    toneMapped: false
+  })
   stars = new THREE.Points(starsGeo, starsMat)
   scene.add(stars)
 }
@@ -212,10 +247,10 @@ function createStars() {
 // ─── 城市标记和天气粒子 ───────────────────────────────────────────────────────
 function createCityMarkers() {
   if (!scene) return   // 场景未就绪时跳过
-  cityMarkers.forEach(m => scene.remove(m))
-  weatherParticles.forEach(p => scene.remove(p))
+  cityMarkers.forEach(disposeObject)
+  weatherSystems.forEach(disposeObject)
   cityMarkers = []
-  weatherParticles = []
+  weatherSystems = []
 
   MAJOR_CITIES.forEach(city => {
     const pos = latLngToVector3(city.lat, city.lng, GLOBE_RADIUS)
@@ -229,41 +264,42 @@ function createCityMarkers() {
     scene.add(marker)
     cityMarkers.push(marker)
 
-    if (weather === 'rain' || weather === 'drizzle' || weather === 'thunderstorm') {
-      const rain = createRainParticles(pos, 80)
-      scene.add(rain)
-      weatherParticles.push(rain)
-    } else if (weather === 'snow') {
-      const snow = createSnowParticles(pos, 60)
-      scene.add(snow)
-      weatherParticles.push(snow)
-    } else if (weather === 'clouds' || weather === 'fog') {
-      const cloud = createCloudMarker(pos)
-      scene.add(cloud)
+    const effect = createWeatherEffect(pos, weather)
+    if (effect.children.length) {
+      scene.add(effect)
+      weatherSystems.push(effect)
     }
   })
 }
 
-// ─── 事件处理：悬停检测 ───────────────────────────────────────────────────────
-function onMouseMove(event) {
+function getHitMarker(event) {
   const rect = renderer.domElement.getBoundingClientRect()
-  mouse.x =  ((event.clientX - rect.left) / rect.width)  * 2 - 1
-  mouse.y = -((event.clientY - rect.top)  / rect.height) * 2 + 1
+  mouse.x = ((event.clientX - rect.left) / rect.width) * 2 - 1
+  mouse.y = -((event.clientY - rect.top) / rect.height) * 2 + 1
 
   raycaster.setFromCamera(mouse, camera)
   const hits = raycaster.intersectObjects(cityMarkers, true)
+  if (!hits.length) return null
 
-  if (hits.length > 0) {
-    let obj = hits[0].object
-    while (obj && !obj.userData.city) obj = obj.parent
-    if (obj?.userData.city) {
-      hoveredCity.value = obj.userData.city
-      tooltipStyle.value = {
-        left: (event.clientX + 16) + 'px',
-        top:  (event.clientY - 40) + 'px'
-      }
-      renderer.domElement.style.cursor = 'pointer'
+  let marker = hits[0].object
+  while (marker && !marker.userData.city) marker = marker.parent
+  if (!marker) return null
+
+  const surfaceNormal = marker.position.clone().normalize()
+  cameraToMarker.copy(camera.position).sub(marker.position).normalize()
+  return surfaceNormal.dot(cameraToMarker) > 0.04 ? marker : null
+}
+
+// ─── 事件处理：悬停检测 ───────────────────────────────────────────────────────
+function onMouseMove(event) {
+  const marker = getHitMarker(event)
+  if (marker) {
+    hoveredCity.value = marker.userData.city
+    tooltipStyle.value = {
+      left: Math.min(event.clientX + 16, window.innerWidth - 164) + 'px',
+      top: Math.max(12, event.clientY - 40) + 'px'
     }
+    renderer.domElement.style.cursor = 'pointer'
   } else {
     hoveredCity.value = null
     renderer.domElement.style.cursor = 'grab'
@@ -272,22 +308,14 @@ function onMouseMove(event) {
 
 // ─── 事件处理：点击选城市 ─────────────────────────────────────────────────────
 function onMouseClick(event) {
-  const rect = renderer.domElement.getBoundingClientRect()
-  mouse.x =  ((event.clientX - rect.left) / rect.width)  * 2 - 1
-  mouse.y = -((event.clientY - rect.top)  / rect.height) * 2 + 1
-
-  raycaster.setFromCamera(mouse, camera)
-  const hits = raycaster.intersectObjects(cityMarkers, true)
-
-  if (hits.length > 0) {
-    let obj = hits[0].object
-    while (obj && !obj.userData.city) obj = obj.parent
-    if (obj?.userData.city) {
-      // 点击后暂停自转，聚焦到城市
-      controls.autoRotate = false
-      setTimeout(() => { controls.autoRotate = true }, 5000)
-      emit('citySelected', obj.userData.city)
-    }
+  const marker = getHitMarker(event)
+  if (marker) {
+    controls.autoRotate = false
+    clearTimeout(autoRotateTimer)
+    autoRotateTimer = setTimeout(() => {
+      controls.autoRotate = !window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    }, 5000)
+    emit('citySelected', marker.userData.city)
   }
 }
 
@@ -299,23 +327,24 @@ function onResize() {
   camera.aspect = w / h
   camera.updateProjectionMatrix()
   renderer.setSize(w, h)
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2))
 }
 
 // ─── 动画主循环 ───────────────────────────────────────────────────────────────
 function animate() {
   animationId = requestAnimationFrame(animate)
+  const delta = Math.min(clock.getDelta(), 0.05)
+  const elapsed = clock.elapsedTime
   controls.update()
 
   // 云层缓慢自转
-  if (clouds) clouds.rotation.y += 0.0002
+  if (clouds) clouds.rotation.y += delta * 0.008
 
   // 星空反向缓转
-  if (stars) stars.rotation.y -= 0.00005
+  if (stars) stars.rotation.y -= delta * 0.0015
 
-  // 更新天气粒子
-  weatherParticles.forEach(p => {
-    if (p.geometry?.attributes?.velocity) updateParticles(p)
-  })
+  cityMarkers.forEach(marker => updateWeatherObject(marker, delta, elapsed))
+  weatherSystems.forEach(system => updateWeatherObject(system, delta, elapsed))
 
   renderer.render(scene, camera)
 }
@@ -346,22 +375,43 @@ onMounted(() => {
     animate()
     renderer.domElement.addEventListener('mousemove', onMouseMove)
     renderer.domElement.addEventListener('click',     onMouseClick)
-    window.addEventListener('resize', onResize)
+    renderer.domElement.addEventListener('mouseleave', () => { hoveredCity.value = null })
+    resizeObserver = new ResizeObserver(onResize)
+    resizeObserver.observe(container.value)
   } catch (err) {
     console.error('[Globe] mount error:', err.message, err.stack)
   }
 })
 
 onUnmounted(() => {
+  destroyed = true
   cancelAnimationFrame(animationId)
+  clearTimeout(autoRotateTimer)
   renderer?.domElement.removeEventListener('mousemove', onMouseMove)
   renderer?.domElement.removeEventListener('click',     onMouseClick)
-  window.removeEventListener('resize', onResize)
+  resizeObserver?.disconnect()
+  controls?.dispose()
+  scene?.traverse(object => {
+    object.geometry?.dispose()
+    const materials = Array.isArray(object.material) ? object.material : [object.material]
+    materials.filter(Boolean).forEach(material => {
+      Object.values(material).forEach(value => {
+        if (value?.isTexture) value.dispose()
+      })
+      material.dispose()
+    })
+  })
   renderer?.dispose()
+  renderer?.domElement.remove()
 })
 
 // 城市天气更新时重建标记
-watch(() => props.citiesWeather.size, () => { createCityMarkers() })
+watch(
+  () => [...props.citiesWeather.entries()]
+    .map(([id, data]) => `${id}:${data.weather}:${data.temp}`)
+    .join('|'),
+  createCityMarkers
+)
 </script>
 
 <style scoped>
